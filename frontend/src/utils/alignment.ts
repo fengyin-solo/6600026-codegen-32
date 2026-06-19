@@ -1,4 +1,4 @@
-import type { AlignmentResult, GCContent, PhyloNode } from '../types';
+import type { AlignmentResult, GCContent, PhyloNode, SequenceAnomaly, SequenceAnomalyReport, AnomalyDetectionResult, AnomalyType } from '../types';
 
 /**
  * Needleman-Wunsch global alignment algorithm
@@ -350,3 +350,275 @@ export const MOCK_SEQUENCES = [
     data: 'ATGATTTCGACTATCTCAACATCTATCTTACTAGTCATCTTAGGAATTTGGGCAATGATCCAAAGATACCTTCAATTCGCCTTCTACTCTGAACATACCATCAATAACTTTCTGATTTCAATTATGCCTTTACCATTGGAAACATTAATCAATCGAAAAATTTTAACTCAATTAAGGTTTTTTCCATCAACAGCAATTTCAATAGTAGATCAACTCATTTTCATCAACAATATCATCAATTTTAGTACAA'
   }
 ];
+
+// ==================== 异常检测算法 ====================
+
+function mean(arr: number[]): number {
+  if (arr.length === 0) return 0;
+  return arr.reduce((a, b) => a + b, 0) / arr.length;
+}
+
+function std(arr: number[]): number {
+  if (arr.length < 2) return 0;
+  const m = mean(arr);
+  const squaredDiffs = arr.map(x => Math.pow(x - m, 2));
+  return Math.sqrt(mean(squaredDiffs));
+}
+
+function zScore(value: number, arr: number[]): number {
+  const s = std(arr);
+  if (s === 0) return 0;
+  return (value - mean(arr)) / s;
+}
+
+function getSeverity(absZ: number): 'low' | 'medium' | 'high' {
+  if (absZ >= 3) return 'high';
+  if (absZ >= 2) return 'medium';
+  return 'low';
+}
+
+function calculateSingleGC(seq: string): number {
+  if (seq.length === 0) return 0;
+  const upper = seq.toUpperCase();
+  let gc = 0;
+  for (const base of upper) {
+    if (base === 'G' || base === 'C') gc++;
+  }
+  return (gc / seq.length) * 100;
+}
+
+function calculateBaseComposition(seq: string): Record<string, number> {
+  const upper = seq.toUpperCase();
+  const counts: Record<string, number> = { A: 0, T: 0, G: 0, C: 0 };
+  for (const base of upper) {
+    if (base in counts) counts[base]++;
+  }
+  const total = upper.length || 1;
+  return {
+    A: (counts.A / total) * 100,
+    T: (counts.T / total) * 100,
+    G: (counts.G / total) * 100,
+    C: (counts.C / total) * 100
+  };
+}
+
+function countAmbiguousBases(seq: string): number {
+  const upper = seq.toUpperCase();
+  let count = 0;
+  for (const base of upper) {
+    if (base !== 'A' && base !== 'T' && base !== 'G' && base !== 'C' && base !== '-') {
+      count++;
+    }
+  }
+  return count;
+}
+
+export function detectLengthAnomalies(sequences: { id: string; name: string; data: string }[]): Map<string, SequenceAnomaly> {
+  const result = new Map<string, SequenceAnomaly>();
+  if (sequences.length < 3) return result;
+
+  const lengths = sequences.map(s => s.data.length);
+  const avgLen = mean(lengths);
+  const threshold = avgLen * 0.5;
+
+  for (const seq of sequences) {
+    const len = seq.data.length;
+    const z = Math.abs(zScore(len, lengths));
+    if (len < avgLen * 0.5 || len > avgLen * 1.5 || z >= 2) {
+      result.set(seq.id, {
+        type: 'length_outlier',
+        severity: getSeverity(z),
+        message: `序列长度 ${len}bp 偏离群体均值 ${Math.round(avgLen)}bp (±${Math.round(avgLen * 0.5)}bp)`,
+        metric: len,
+        threshold: threshold,
+        zScore: z
+      });
+    }
+  }
+  return result;
+}
+
+export function detectGCContentAnomalies(sequences: { id: string; name: string; data: string }[]): Map<string, SequenceAnomaly> {
+  const result = new Map<string, SequenceAnomaly>();
+  if (sequences.length < 3) return result;
+
+  const gcContents = sequences.map(s => calculateSingleGC(s.data));
+  const avgGC = mean(gcContents);
+  const stdGC = std(gcContents);
+  const threshold = stdGC * 2;
+
+  for (let i = 0; i < sequences.length; i++) {
+    const seq = sequences[i];
+    const gc = gcContents[i];
+    const z = Math.abs(zScore(gc, gcContents));
+    if (z >= 2) {
+      result.set(seq.id, {
+        type: 'gc_content_outlier',
+        severity: getSeverity(z),
+        message: `GC含量 ${gc.toFixed(1)}% 偏离群体均值 ${avgGC.toFixed(1)}% (Z=${z.toFixed(2)})`,
+        metric: gc,
+        threshold: avgGC,
+        zScore: z
+      });
+    }
+  }
+  return result;
+}
+
+export function detectDistanceAnomalies(sequences: { id: string; name: string; data: string }[]): Map<string, SequenceAnomaly> {
+  const result = new Map<string, SequenceAnomaly>();
+  if (sequences.length < 4) return result;
+
+  const seqData = sequences.map(s => ({ name: s.name, data: s.data }));
+  const distMatrix = calculateDistanceMatrix(seqData);
+
+  const avgDistances = distMatrix.map(row => {
+    const others = row.filter(d => d !== 0);
+    return mean(others);
+  });
+
+  const globalAvgDist = mean(avgDistances);
+  const threshold = globalAvgDist * 1.5;
+
+  for (let i = 0; i < sequences.length; i++) {
+    const seq = sequences[i];
+    const avgDist = avgDistances[i];
+    const z = Math.abs(zScore(avgDist, avgDistances));
+    if (z >= 2 || avgDist > threshold) {
+      result.set(seq.id, {
+        type: 'distance_outlier',
+        severity: getSeverity(z),
+        message: `与其他序列平均遗传距离 ${avgDist.toFixed(4)} 偏高 (群体均值 ${globalAvgDist.toFixed(4)})`,
+        metric: avgDist,
+        threshold: threshold,
+        zScore: z
+      });
+    }
+  }
+  return result;
+}
+
+export function detectBaseCompositionAnomalies(sequences: { id: string; name: string; data: string }[]): Map<string, SequenceAnomaly> {
+  const result = new Map<string, SequenceAnomaly>();
+  if (sequences.length < 3) return result;
+
+  const comps = sequences.map(s => calculateBaseComposition(s.data));
+  const bases = ['A', 'T', 'G', 'C'];
+
+  for (const base of bases) {
+    const values = comps.map(c => c[base]);
+    for (let i = 0; i < sequences.length; i++) {
+      const seq = sequences[i];
+      const val = values[i];
+      const z = Math.abs(zScore(val, values));
+      if (z >= 2.5 && !result.has(seq.id)) {
+        result.set(seq.id, {
+          type: 'base_composition_anomaly',
+          severity: getSeverity(z),
+          message: `${base} 碱基占比 ${val.toFixed(1)}% 异常偏高/低 (Z=${z.toFixed(2)})`,
+          metric: val,
+          threshold: mean(values),
+          zScore: z
+        });
+      }
+    }
+  }
+  return result;
+}
+
+export function detectAmbiguousBases(sequences: { id: string; name: string; data: string }[]): Map<string, SequenceAnomaly> {
+  const result = new Map<string, SequenceAnomaly>();
+
+  for (const seq of sequences) {
+    const ambCount = countAmbiguousBases(seq.data);
+    const pct = seq.data.length > 0 ? (ambCount / seq.data.length) * 100 : 0;
+    const threshold = 1;
+    if (pct >= threshold || ambCount > 0) {
+      result.set(seq.id, {
+        type: 'ambiguous_bases',
+        severity: pct >= 5 ? 'high' : pct >= 1 ? 'medium' : 'low',
+        message: ambCount > 0 
+          ? `包含 ${ambCount} 个非标准碱基 (${pct.toFixed(2)}%)，可能存在测序错误`
+          : `序列中存在非标准碱基字符`,
+        metric: pct,
+        threshold: threshold
+      });
+    }
+  }
+  return result;
+}
+
+export function runFullAnomalyDetection(
+  sequences: { id: string; name: string; data: string }[]
+): AnomalyDetectionResult {
+  const reports: SequenceAnomalyReport[] = [];
+  const anomalyMap: Map<string, SequenceAnomaly[]> = new Map();
+
+  const detectors = [
+    detectLengthAnomalies,
+    detectGCContentAnomalies,
+    detectDistanceAnomalies,
+    detectBaseCompositionAnomalies,
+    detectAmbiguousBases
+  ];
+
+  for (const detector of detectors) {
+    const detected = detector(sequences);
+    detected.forEach((anomaly, seqId) => {
+      if (!anomalyMap.has(seqId)) {
+        anomalyMap.set(seqId, []);
+      }
+      anomalyMap.get(seqId)!.push(anomaly);
+    });
+  }
+
+  for (const seq of sequences) {
+    const anomalies = anomalyMap.get(seq.id) || [];
+    const overallScore = anomalies.reduce((acc, a) => {
+      const weight = a.severity === 'high' ? 3 : a.severity === 'medium' ? 2 : 1;
+      return acc + weight * (a.zScore || 1);
+    }, 0);
+    reports.push({
+      sequenceId: seq.id,
+      sequenceName: seq.name,
+      anomalies,
+      overallScore: Math.round(overallScore * 100) / 100,
+      isAnomaly: anomalies.length > 0
+    });
+  }
+
+  const lengths = sequences.map(s => s.data.length);
+  const gcContents = sequences.map(s => calculateSingleGC(s.data));
+  
+  let avgDistance = 0;
+  if (sequences.length >= 2) {
+    const seqData = sequences.map(s => ({ name: s.name, data: s.data }));
+    const distMatrix = calculateDistanceMatrix(seqData);
+    const allDists: number[] = [];
+    for (let i = 0; i < distMatrix.length; i++) {
+      for (let j = i + 1; j < distMatrix[i].length; j++) {
+        allDists.push(distMatrix[i][j]);
+      }
+    }
+    avgDistance = mean(allDists);
+  }
+
+  const anomalyCount = reports.filter(r => r.isAnomaly).length;
+
+  reports.sort((a, b) => b.overallScore - a.overallScore);
+
+  return {
+    reports,
+    anomalyCount,
+    totalSequences: sequences.length,
+    detectionTime: new Date(),
+    summary: {
+      avgLength: Math.round(mean(lengths) * 100) / 100,
+      stdLength: Math.round(std(lengths) * 100) / 100,
+      avgGC: Math.round(mean(gcContents) * 100) / 100,
+      stdGC: Math.round(std(gcContents) * 100) / 100,
+      avgDistance: Math.round(avgDistance * 10000) / 10000,
+      stdDistance: 0
+    }
+  };
+}

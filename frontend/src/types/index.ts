@@ -29,3 +29,43 @@ export interface GCContent {
   position: number;
   gc: number;
 }
+
+export type AnomalyType = 
+  | 'length_outlier' 
+  | 'gc_content_outlier' 
+  | 'distance_outlier' 
+  | 'base_composition_anomaly'
+  | 'ambiguous_bases'
+  | 'high_gap_density';
+
+export interface SequenceAnomaly {
+  type: AnomalyType;
+  severity: 'low' | 'medium' | 'high';
+  message: string;
+  metric: number;
+  threshold: number;
+  zScore?: number;
+}
+
+export interface SequenceAnomalyReport {
+  sequenceId: string;
+  sequenceName: string;
+  anomalies: SequenceAnomaly[];
+  overallScore: number;
+  isAnomaly: boolean;
+}
+
+export interface AnomalyDetectionResult {
+  reports: SequenceAnomalyReport[];
+  anomalyCount: number;
+  totalSequences: number;
+  detectionTime: Date;
+  summary: {
+    avgLength: number;
+    stdLength: number;
+    avgGC: number;
+    stdGC: number;
+    avgDistance: number;
+    stdDistance: number;
+  };
+}

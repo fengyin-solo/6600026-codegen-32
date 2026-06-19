@@ -1,13 +1,14 @@
 import { defineStore } from 'pinia';
 import { ref, computed } from 'vue';
-import type { Sequence, AlignmentResult, GCContent, PhyloNode } from '../types';
+import type { Sequence, AlignmentResult, GCContent, PhyloNode, AnomalyDetectionResult } from '../types';
 import {
   needlemanWunsch,
   smithWaterman,
   calculateGCContent,
   calculateDistanceMatrix,
   buildNJTree,
-  MOCK_SEQUENCES
+  MOCK_SEQUENCES,
+  runFullAnomalyDetection
 } from '../utils/alignment';
 
 export const useSequenceStore = defineStore('sequence', () => {
@@ -18,6 +19,9 @@ export const useSequenceStore = defineStore('sequence', () => {
   const phyloTree = ref<PhyloNode | null>(null);
   const selectedSeq1 = ref<string>('');
   const selectedSeq2 = ref<string>('');
+  const anomalyResult = ref<AnomalyDetectionResult | null>(null);
+  const isDetectingAnomalies = ref(false);
+  const anomalyDismissed = ref<Set<string>>(new Set());
 
   const alignmentIdentity = computed(() => {
     return alignmentResult.value ? alignmentResult.value.identity : 0;
@@ -26,6 +30,15 @@ export const useSequenceStore = defineStore('sequence', () => {
   const alignmentScore = computed(() => {
     return alignmentResult.value ? alignmentResult.value.score : 0;
   });
+
+  const activeAnomalies = computed(() => {
+    if (!anomalyResult.value) return [];
+    return anomalyResult.value.reports.filter(
+      r => r.isAnomaly && !anomalyDismissed.value.has(r.sequenceId)
+    );
+  });
+
+  const activeAnomalyCount = computed(() => activeAnomalies.value.length);
 
   function addSequence(id: string, name: string, data: string) {
     sequences.value.push({
@@ -79,6 +92,33 @@ export const useSequenceStore = defineStore('sequence', () => {
     gcData.value = calculateGCContent(seq.data, windowSize);
   }
 
+  function detectAnomalies() {
+    if (sequences.value.length < 2) {
+      anomalyResult.value = null;
+      return;
+    }
+    isDetectingAnomalies.value = true;
+    setTimeout(() => {
+      const seqData = sequences.value.map(s => ({ id: s.id, name: s.name, data: s.data }));
+      anomalyResult.value = runFullAnomalyDetection(seqData);
+      isDetectingAnomalies.value = false;
+    }, 100);
+  }
+
+  function dismissAnomaly(seqId: string) {
+    anomalyDismissed.value.add(seqId);
+  }
+
+  function clearAnomalyDismissals() {
+    anomalyDismissed.value.clear();
+  }
+
+  function getAnomaliesForSequence(seqId: string) {
+    if (!anomalyResult.value) return [];
+    const report = anomalyResult.value.reports.find(r => r.sequenceId === seqId);
+    return report ? report.anomalies : [];
+  }
+
   return {
     sequences,
     alignmentResult,
@@ -89,11 +129,19 @@ export const useSequenceStore = defineStore('sequence', () => {
     selectedSeq2,
     alignmentIdentity,
     alignmentScore,
+    anomalyResult,
+    isDetectingAnomalies,
+    activeAnomalies,
+    activeAnomalyCount,
     addSequence,
     removeSequence,
     runAlignment,
     loadMockSequences,
     buildTree,
-    analyzeGC
+    analyzeGC,
+    detectAnomalies,
+    dismissAnomaly,
+    clearAnomalyDismissals,
+    getAnomaliesForSequence
   };
 });
